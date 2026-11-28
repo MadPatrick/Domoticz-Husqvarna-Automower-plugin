@@ -457,6 +457,7 @@ class Husqvarna:
             return False
 
         if ( mower_id := self._find_id_from_name(mower_name) ):
+            self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
             response = self._http_with_retry(
                 HttpMethod.POST,
                 f'{ApiEndpoints.MOWERS}/{mower_id}/statistics/resetCuttingBladeUsageTime',
