@@ -44,6 +44,11 @@ In theory we could now have a polling interval of every minute (which seems a bi
   * Husqvarna Cloud connection errors
   * Husqvarna returns that quota limit is achieved.
 
+## Real-time updates (websocket)
+When the python package `websocket-client` is installed on the Domoticz server (Debian/Raspberry Pi OS: `sudo apt install python3-websocket`, or `pip3 install websocket-client`), the plugin opens a websocket connection with the Husqvarna Cloud. Changes such as charging, mowing, going home, errors and battery level are then shown within seconds, and the REST API is only polled every 30 minutes (`"websocket"` in `update_interval (min)` of Husqvarna.json) for the statistics and as safety net. Websocket messages do not count for the API quota.
+
+Without the package, or with `"websocket": false` in Husqvarna.json, the plugin keeps polling as before.
+
 ## Updating
 When updating to the plugin supporting the Extended Plugin Framework, new devices are created. To keep the history, use the "replace" function from the GUI. Then all the history will be kept and all the references to the devices in scripts, groups, ... are also kept.
 

@@ -743,15 +743,8 @@ class Husqvarna:
                     self.mowers[index]['planner']['restricted_reason'] = planner.get('restrictedReason')
                     
                     # Error information
-                    try:
-                        error_code = attributes.get('mower', {}).get('errorCode')
-                        if self.mowers[index].get('state') in [State.ERROR.name, State.FATAL_ERROR.name, State.ERROR_AT_POWER_UP.name] and error_code is not None:
-                            self.mowers[index]['error_state'] = ErrorCodes.get_description(error_code)
-                        else:
-                            self.mowers[index]['error_state'] = None
-                    except Exception as e:
-                        log(f"Error getting error state: {e}")
-                        self.mowers[index]['error_state'] = None
+                    self.mowers[index]['error_code'] = attributes.get('mower', {}).get('errorCode')
+                    self._update_error_state(self.mowers[index])
                         
                 except Exception as e:
                     log(f"Error parsing mower info for {mower_name}: {e}")
@@ -825,6 +818,77 @@ class Husqvarna:
         )
         
         return bool(response)
+
+    @staticmethod
+    def _update_error_state(mower: Dict[str, Any]) -> None:
+        """Set the human readable error_state of a mower from its state and error_code."""
+        try:
+            error_code = mower.get('error_code')
+            if mower.get('state') in [State.ERROR.name, State.FATAL_ERROR.name, State.ERROR_AT_POWER_UP.name] and error_code is not None:
+                mower['error_state'] = ErrorCodes.get_description(error_code)
+            else:
+                mower['error_state'] = None
+        except Exception as e:
+            log(f"Error getting error state: {e}")
+            mower['error_state'] = None
+
+    def get_ws_auth_header(self) -> Optional[str]:
+        """Return the current Authorization header value for the websocket connection."""
+        if self.session is None or not self.state.authenticated:
+            return None
+        return self.session.headers.get('Authorization')
+
+    def apply_ws_event(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Merge a websocket event (v2) into the mower data.
+        Args:
+            event: decoded websocket message with 'id', 'type' and 'attributes'
+        Returns:
+            Optional[Dict[str, Any]]: the updated mower, or None if nothing was updated
+        """
+        mower_id = event.get('id')
+        event_type = event.get('type', '')
+        attributes = event.get('attributes', {}) or {}
+        mower = next((m for m in self.mowers if m.get('id') == mower_id), None)
+        if mower is None:
+            log(f"Websocket event {event_type} for unknown mower id {mower_id}.")
+            return None
+
+        if event_type == 'battery-event-v2':
+            battery = attributes.get('battery', {})
+            if 'batteryPercent' in battery:
+                mower['battery_pct'] = battery['batteryPercent']
+
+        elif event_type == 'mower-event-v2':
+            status = attributes.get('mower', {})
+            for api_key, key in (('activity', 'activity'), ('state', 'state'), ('errorCode', 'error_code')):
+                if api_key in status:
+                    mower[key] = status[api_key]
+            self._update_error_state(mower)
+
+        elif event_type == 'planner-event-v2':
+            planner = attributes.get('planner', {})
+            mower.setdefault('planner', {})
+            if 'nextStartTimestamp' in planner:
+                mower['planner']['next_start_timestamp'] = planner['nextStartTimestamp']
+            if 'restrictedReason' in planner:
+                mower['planner']['restricted_reason'] = planner['restrictedReason']
+
+        elif event_type == 'cuttingHeight-event-v2':
+            height = attributes.get('cuttingHeight', {}).get('height')
+            if height is not None:
+                mower['cutting_height'] = height
+
+        elif event_type == 'position-event-v2':
+            position = attributes.get('position')
+            if position:
+                mower['location'] = position
+
+        else:
+            # headlights, calendar, message events: nothing to update in the devices
+            return None
+
+        return mower
 
     def _find_id_from_name(self, name: str) -> Optional[str]:
         """

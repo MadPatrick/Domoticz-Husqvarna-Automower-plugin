@@ -37,13 +37,14 @@ from domoticzEx_tools import (
 
 # Local imports
 import Husqvarna
+import HusqvarnaWebsocket
 
 # XML plugin configuration
 """
-<plugin key="Husqvarna" name="Husqvarna" author="Filip Demaertelaere" version="2.2.0">
+<plugin key="Husqvarna" name="Husqvarna" author="Filip Demaertelaere" version="2.3.0">
     <description>
         <h2>Husqvarna</h2>
-        <p>Version 2.2.0</p>
+        <p>Version 2.3.0</p>
         <p>The Husqvarna plugin for Domoticz provides seamless integration with your Husqvarna robotic lawnmowers. Leveraging the official Husqvarna API, this plugin allows you to monitor your mower's status and control key functions directly from your Domoticz environment. It creates virtual devices for each connected mower, offering real-time insights into its activity, battery level, cutting height, and precise location.</p>
         <br/>
         <h2>Key features</h2>
@@ -56,6 +57,7 @@ import Husqvarna
             <li><b>Next Schedule:</b> Shows the next upcoming scheduled mowing session.</li>
             <li><b>Charging:</b> Separate On/Off device that is On while the mower is charging in its base station.</li>
             <li><b>Statistics:</b> Number of charging cycles, total cutting time and cutting blade usage time (hours), read from the same status call (no extra API calls). Use the action <b>Reset blade usage</b> after replacing the blades.</li>
+            <li><b>Real-time updates (websocket):</b> When the python package <i>websocket-client</i> is installed (Debian: <code>apt install python3-websocket</code>), the plugin receives changes (charging, mowing, errors, battery, ...) within seconds and polls the REST API only every 30 minutes (setting "websocket" in update_interval). Without the package, the plugin keeps polling as before.</li>
             <li><b>Zone Management:</b> Define custom zones for your property to get distance information and easily identify which zone your mower is currently in.</li>
         </ul>
         <p>The RUN device generates a command <b>resume schedule</b> (ON) and <b>park until further notice</b> (OFF). For a fluent integration and the ability to use the timer mechanism of Domoticz to manage the Husqvarna mower, define a full-day schedule (00:00-24:00) on the mower or in the Husqvarna app for the complete week.</p>
@@ -74,7 +76,8 @@ import Husqvarna
         <ul>
             <li><b>zones:</b> List of dictionaries, defining a name of a zone and the coordinates of its center. The name of the zone is logged in Location device depending on the mowers location.</li>
             <li><b>height_min_max (cm):</b> Convertion table of the mowing height steps to centimeter. The number of steps can be found in the Husqvarna Mower App.</li>
-            <li><b>update_interval (min):</b> Definition of interval time for mower updates in special cases/periods (eg mower is OFF, quota errors, ...).</li>
+            <li><b>update_interval (min):</b> Definition of interval time for mower updates in special cases/periods (eg mower is OFF, quota errors, websocket connected, ...).</li>
+            <li><b>websocket:</b> true/false to enable or disable real-time updates via the websocket (default true).</li>
             <li><b>start_duration (min):</b> Mowing duration assigned to the "Start mowing" command.</li>
         </ul>
         <br/>
@@ -86,8 +89,9 @@ import Husqvarna
         { "name": "BackGarden", "latitude": 50.8400, "longitude": 4.3400 }
     ],
     "height_min_max (cm)": { "min": 2, "max": 6, "steps": 9 },
-    "update_interval (min)": { "off": 60, "cloud_error": 180, "quota_error": 30 },
-    "start_duration (min)": 360 
+    "update_interval (min)": { "off": 60, "cloud_error": 180, "quota_error": 30, "websocket": 30 },
+    "start_duration (min)": 360,
+    "websocket": true
 
 }
         </code></pre>
@@ -153,6 +157,7 @@ class UpdateSpeed(IntEnum):
     LIMITS_EXCEEDED = 2
     ALL_OFF = 3
     SYSTEM_ERROR = 4
+    WEBSOCKET = 5
 
 class ExecutionStatus(IntEnum):
     """Execution status values for mower commands."""
@@ -166,6 +171,8 @@ class HusqvarnaAction(str, Enum):
     GET_MOWERS = 'GetMowers'
     GET_STATUS = 'GetStatus'
     SET_CUTTING_HEIGHT = 'SetCuttingHeight'
+    WS_EVENT = 'WebsocketEvent'
+    WS_CONNECTION = 'WebsocketConnection'
     START = Husqvarna.MowerAction.START.value
     PAUSE = Husqvarna.MowerAction.PAUSE.value
     RESUME_SCHEDULE = Husqvarna.MowerAction.RESUME_SCHEDULE.value
@@ -180,6 +187,7 @@ class MowerConfig:
     height_min_max: Dict[str, Any] = field(default_factory=dict)
     update_interval: Dict[str, Any] = field(default_factory=dict)
     start_duration: int = field(default_factory=int)
+    websocket: bool = True
 
 @dataclass
 class ExecutionState:
@@ -200,6 +208,7 @@ class HusqvarnaPlugin:
         self.system_retries = 0
         self.execution_status = {}  # type: Dict[str, ExecutionState]
         self.husqvarna_api = None   # type: Optional[Husqvarna.Husqvarna]
+        self.websocket = None       # type: Optional[HusqvarnaWebsocket.HusqvarnaWebsocket]
         self.config = MowerConfig()
         self.tasks_queue = queue.Queue()
         self.tasks_thread = threading.Thread(
@@ -244,7 +253,7 @@ class HusqvarnaPlugin:
         try:
             # Default values if config file not found or invalid
             default_height_min_max = {"min": 2, "max": 6, "steps": 9}
-            default_update_interval = { "off": 60, "cloud_error": 180, "quota_error": 30 }
+            default_update_interval = { "off": 60, "cloud_error": 180, "quota_error": 30, "websocket": 30 }
             default_start_duration = 360
 
             position_parts = Settings['Location'].split(';')
@@ -266,6 +275,7 @@ class HusqvarnaPlugin:
                 self.config.height_min_max = config_data.get('height_min_max (cm)', default_height_min_max)
                 self.config.update_interval = config_data.get('update_interval (min)', default_update_interval)
                 self.config.start_duration = config_data.get('start_duration (min)', default_start_duration)
+                self.config.websocket = bool(config_data.get('websocket', True))
                 Domoticz.Debug(f'Zones found: {self.config.zones}.')
                 Domoticz.Debug(f'Cutting height range found: {self.config.height_min_max}.')
                 Domoticz.Debug(f'Update interval settings found: {self.config.update_interval}.')
@@ -291,6 +301,12 @@ class HusqvarnaPlugin:
         """Handle the plugin shutdown process."""
         Domoticz.Debug('onStop called')
         self.stop_requested = True
+
+        # Stop websocket thread
+        if self.websocket:
+            self.websocket.stop()
+            self.websocket.join(timeout=10)
+            self.websocket = None
         
         # Signal queue thread to exit
         self.tasks_queue.put(None)
@@ -520,6 +536,14 @@ class HusqvarnaPlugin:
                 Domoticz.Status(f'Reduce status update speed to {self.run_again/DomoticzConstants.MINUTE} minutes as all Husqvarna mowers are off.')
                 self.speed_status = UpdateSpeed.ALL_OFF
 
+        elif self._websocket_connected():
+            # Real-time updates via websocket - REST only needed for statistics and as safety net
+            self.run_again = self.config.update_interval.get('websocket', 30) * DomoticzConstants.MINUTE
+
+            if self.speed_status != UpdateSpeed.WEBSOCKET:
+                Domoticz.Status(f'Status update speed set to {self.run_again/DomoticzConstants.MINUTE} minutes as the websocket is connected.')
+                self.speed_status = UpdateSpeed.WEBSOCKET
+
         elif self.husqvarna_api and any(m.get('activity', '') == 'GOING_HOME' for m in self.husqvarna_api.mowers if isinstance(m, dict)): # Added type check for 'm'
             configured_interval_minutes = float(Parameters.get('Mode5', '1').replace(',','.'))
             self.run_again = DomoticzConstants.MINUTE
@@ -584,8 +608,17 @@ class HusqvarnaPlugin:
         """
         action = task['Action']
         
+        # Handle real-time websocket event (no change of polling interval)
+        if action == HusqvarnaAction.WS_EVENT.value:
+            self._handle_ws_event_task(task.get('Event', {}))
+
+        # Websocket connected/disconnected: adapt polling interval
+        elif action == HusqvarnaAction.WS_CONNECTION.value:
+            Domoticz.Status(f"Websocket {'connected: real-time updates active' if task.get('Connected') else 'disconnected: back to polling'}.")
+            self._adjust_update_frequency()
+
         # Handle login
-        if action == HusqvarnaAction.LOGIN.value:
+        elif action == HusqvarnaAction.LOGIN.value:
             self._handle_login_task()
 
         else:            
@@ -616,11 +649,43 @@ class HusqvarnaPlugin:
         if self.husqvarna_api:
             self.system_retries = 0
             Domoticz.Debug("Successfully logged in to Husqvarna API.")
+            self._start_websocket()
         else:
             error = self.husqvarna_api.get_http_error() if self.husqvarna_api is not None else 'Unknown'
             Domoticz.Error(f"Unable to get credentials from Husqvarna Cloud: {error}")
             self.system_retries += 1
             timeout_device(Devices)
+
+    def _start_websocket(self) -> None:
+        """Start the websocket thread for real-time updates (once), if enabled and available."""
+        if self.websocket is not None or self.stop_requested or not self.config.websocket:
+            return
+        if not HusqvarnaWebsocket.WEBSOCKET_AVAILABLE:
+            Domoticz.Status("Python package 'websocket-client' not installed (apt install python3-websocket); no real-time updates, polling only.")
+            return
+        self.websocket = HusqvarnaWebsocket.HusqvarnaWebsocket(
+            get_auth_header=lambda: self.husqvarna_api.get_ws_auth_header() if self.husqvarna_api else None,
+            on_event=lambda event: self.tasks_queue.put({'Action': HusqvarnaAction.WS_EVENT.value, 'Event': event}),
+            on_connection_change=lambda connected: self.tasks_queue.put({'Action': HusqvarnaAction.WS_CONNECTION.value, 'Connected': connected}),
+            log=Domoticz.Debug,
+        )
+        self.websocket.start()
+
+    def _websocket_connected(self) -> bool:
+        return bool(self.websocket and self.websocket.connected)
+
+    def _handle_ws_event_task(self, event: Dict[str, Any]) -> None:
+        """Process a real-time event received via the websocket."""
+        if not self.husqvarna_api:
+            return
+        Domoticz.Debug(f"Websocket event received: {event}")
+        if event.get('type') == 'message-event-v2':
+            message = event.get('attributes', {}).get('message', {})
+            mower = next((m for m in self.husqvarna_api.mowers if m.get('id') == event.get('id')), {})
+            Domoticz.Status(f"Message from {mower.get('name', event.get('id'))}: {message.get('code')} ({message.get('severity')}).")
+            return
+        if ( mower := self.husqvarna_api.apply_ws_event(event) ):
+            self._update_mower_devices(mower)
 
     def _handle_get_mowers_task(self) -> None:
         """Handle retrieving the list of mowers."""
