@@ -36,6 +36,7 @@ RECV_TIMEOUT = 5              # seconds; also the max delay to notice a stop req
 CONNECT_TIMEOUT = 10          # seconds
 RECONNECT_DELAY_MIN = 2       # seconds
 RECONNECT_DELAY_MAX = 600     # seconds
+HEALTHY_AFTER = 60            # seconds connected before the reconnect delay is reset
 
 
 class HusqvarnaWebsocket(threading.Thread):
@@ -63,6 +64,7 @@ class HusqvarnaWebsocket(threading.Thread):
         self._stop_event = threading.Event()
         self._ws = None
         self.connected = False
+        self._healthy = False            # a message was received on the current connection
 
     def stop(self) -> None:
         """Request the thread to stop; the receive loop notices it within RECV_TIMEOUT seconds."""
@@ -91,6 +93,7 @@ class HusqvarnaWebsocket(threading.Thread):
                 self._stop_event.wait(RECONNECT_DELAY_MIN * 5)
                 continue
 
+            connected_at = None
             try:
                 self._log('Websocket: connecting.')
                 self._ws = websocket.create_connection(
@@ -101,11 +104,18 @@ class HusqvarnaWebsocket(threading.Thread):
                 self._ws.settimeout(RECV_TIMEOUT)
                 self._set_connected(True)
                 self._log('Websocket: connected.')
-                delay = RECONNECT_DELAY_MIN
+                self._healthy = False
+                connected_at = time.monotonic()
                 self._receive_loop()
+                delay = RECONNECT_DELAY_MIN
             except Exception as err:
                 self._log(f'Websocket: connection error: {err}')
                 self._set_connected(False)
+                # Back to the short delay only when the last connection really worked (a message
+                # received or a minute connected). Otherwise a connection that Husqvarna closes
+                # straight away (eg expired token) would be retried every 2 seconds.
+                if connected_at is not None and (self._healthy or time.monotonic() - connected_at > HEALTHY_AFTER):
+                    delay = RECONNECT_DELAY_MIN
                 if self._stop_event.wait(delay):
                     break
                 delay = min(delay * 2, RECONNECT_DELAY_MAX)
@@ -138,8 +148,10 @@ class HusqvarnaWebsocket(threading.Thread):
             if not message:
                 if not self._ws.connected:
                     raise ConnectionError('connection closed by Husqvarna')
+                self._healthy = True
                 # Empty message = answer on keepalive
                 continue
+            self._healthy = True
             try:
                 event = json.loads(message)
             except (TypeError, ValueError):

@@ -11,13 +11,13 @@ Based on the official Husqvarna API:
 https://developer.husqvarnagroup.cloud/
 
 Author: Filip Demaertelaere
-Version: 2.0.0
+Version: 3.0.1
 """
 
 import time
 import httpx
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any, Union, Tuple, cast
+from typing import Dict, List, Optional, Any, Union
 from enum import Enum
 from dataclasses import dataclass, field
 import json
@@ -52,6 +52,7 @@ class ApiEndpoints:
 class ApiConfig:
     """Configuration values for API communication."""
     RETRY_DELAY = 2             # Seconds between API calls for retries
+    MAX_RETRY_AFTER = 10        # Max seconds to wait for a 429 Retry-After before retrying once
     TIMEOUT = 8                 # Seconds for connection and read timeout
     TOKEN_REFRESH_MARGIN = 600  # Seconds before token expiration to refresh
 
@@ -98,7 +99,7 @@ class State(Enum):
     """
     UNKNOWN = 'Unknown'
     NOT_APPLICABLE = ''
-    PAUSED = 'Pauzed'
+    PAUSED = 'Paused'
     IN_OPERATION = 'In operation'
     WAIT_UPDATING = 'Updating firmware'
     WAIT_POWER_UP = 'Power-up testing'
@@ -117,7 +118,7 @@ class PlannerRestrictedReason(Enum):
     WEEK_SCHEDULE = None
     PARK_OVERRIDE = 'Parked (override)'
     SENSOR = 'Grass too short'
-    DAILY_LIMIT = 'Daily mowering limit reached'
+    DAILY_LIMIT = 'Daily mowing limit reached'
     FOTA = 'Updating firmware'
     FROST = 'Frost protection'
     ALL_WORK_AREAS_COMPLETED = 'All areas completed'
@@ -252,7 +253,7 @@ class ErrorCodes:
         118:  'Charging system problem',
         119:  'Zone generator problem',
         120:  'Internal voltage error',
-        121:  'High internal temerature',
+        121:  'High internal temperature',
         122:  'CAN error',
         123:  'Destination not reachable',
         124:  'Destination blocked',
@@ -317,14 +318,6 @@ class Husqvarna:
         # log(f'Husqvarna object returns {self.state.authenticated}.')
         return self.state.authenticated
 
-    def __enter__(self) -> 'Husqvarna':
-        """Context manager entry point."""
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        """Context manager exit - ensure the session is closed."""
-        self.close()
-
     def _create_session(self) -> httpx.Client:
         """
         Create an HTTP session for API communication.
@@ -354,25 +347,6 @@ class Husqvarna:
                 self.state.timestamp_last_update_mower_list = datetime.now()
                 return True
         return False
-
-    def get_mower_messages(self, mower_name: str) -> Optional[Dict[str, Any]]:
-        """
-        Get messages for a specific mower.
-        Args:
-            mower_name: Name of the mower
-        Returns:
-            Optional[Dict[str, Any]]: Messages if available, None otherwise
-        """
-        if not self._check_access_token_and_renew():
-            return None
-
-        if ( mower_id := self._find_id_from_name(mower_name) ):
-            return self._http_with_retry(
-                HttpMethod.GET,
-                f'{ApiEndpoints.MOWERS}/{mower_id}/messages',
-                mower_name=mower_name
-            )
-        return None
 
     def get_mowers_info(self) -> bool:
         """
@@ -461,45 +435,9 @@ class Husqvarna:
             return False
 
         if ( mower_id := self._find_id_from_name(mower_name) ):
-            self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
             response = self._http_with_retry(
                 HttpMethod.POST,
                 f'{ApiEndpoints.MOWERS}/{mower_id}/statistics/resetCuttingBladeUsageTime',
-                mower_name=mower_name
-            )
-            return response is not None
-        return False
-
-    def set_headlight(self, mower_name: str, light: bool) -> bool:
-        """
-        Set the mower's headlight state.
-        Args:
-            mower_name: Name of the mower
-            light: True to turn on, False to turn off
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        if not self._check_access_token_and_renew():
-            return False
-
-        if ( mower_id := self._find_id_from_name(mower_name) ):
-            headlight_mode = 'ALWAYS_ON' if light else 'ALWAYS_OFF'
-            json_payload = {
-                'data': {
-                    'type': 'settings',
-                    'attributes': {
-                        'headlight': {
-                            'mode': headlight_mode
-                        }
-                    }
-                }
-            }
-            
-            self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
-            response = self._http_with_retry(
-                HttpMethod.POST,
-                f'{ApiEndpoints.MOWERS}/{mower_id}/settings',
-                json_post_data=json_payload,
                 mower_name=mower_name
             )
             return response is not None
@@ -527,7 +465,6 @@ class Husqvarna:
                 }
             }
             
-            self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
             response = self._http_with_retry(
                 HttpMethod.POST,
                 f'{ApiEndpoints.MOWERS}/{mower_id}/settings',
@@ -602,14 +539,12 @@ class Husqvarna:
         """
         # Clear existing headers
         self.session.headers.clear()
-        self.session.headers.update({'Content-Type': 'application/x-www-form-urlencoded'})
         
         # Prepare authentication data
         auth_data = {
             'grant_type': 'client_credentials',
             'client_id': self.client_id,
-            'client_secret': self.client_secret,
-            'token_endpoint': ApiEndpoints.TOKEN_REQUEST
+            'client_secret': self.client_secret
         }
         
         # Make the request
@@ -640,7 +575,7 @@ class Husqvarna:
             })
             
             log(f"New access token generated! Expiration: {datetime.now() + timedelta(seconds=response.get('expires_in', 0))} - "
-                f"Type: {response.get('token_type', '')} - Token: ...{response.get('access_token', 'N/A')[-20:]}.")
+                f"Type: {response.get('token_type', '')} - Token: ...{response.get('access_token', 'N/A')[-6:]}.")
                 
             return True
         else:
@@ -661,7 +596,7 @@ class Husqvarna:
         log(f"Use existing access token! Expiration: "
             f"{self.state.access_token_expiration} - "
             f"Type: {self.state.access_token.get('token_type', '') if self.state.access_token else 'N/A'} - "
-            f"Token: ...{self.state.access_token.get('access_token', 'N/A')[-20:] if self.state.access_token else 'N/A'}.")
+            f"Token: ...{self.state.access_token.get('access_token', 'N/A')[-6:] if self.state.access_token else 'N/A'}.")
 
         self.state.authenticated = True    
         return self.state.authenticated
@@ -813,7 +748,6 @@ class Husqvarna:
             }
             
         # Send the command
-        self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
         response = self._http_with_retry(
             HttpMethod.POST,
             f'{ApiEndpoints.MOWERS}/{mower_id}/actions',
@@ -945,6 +879,15 @@ class Husqvarna:
             # Handle unexpected errors during analysis
             return f"({mower_name or 'Unknown'} - {response.status_code}) Error analyzing API response (url: {url}, response: {response.text}): {e}"
 
+    @staticmethod
+    def _retry_after_seconds(response: httpx.Response) -> Optional[int]:
+        """Seconds from a Retry-After header (only the number form), or None."""
+        value = response.headers.get('Retry-After', '')
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return None
+
     def _http_with_retry(
         self, 
         method: HttpMethod, 
@@ -965,6 +908,7 @@ class Husqvarna:
             Optional[Dict[str, Any]]: JSON response if successful, None otherwise
         """
         retry_counter = 0
+        retried_429 = False
         execution_status = False
         self.state.error = ''
         response = None
@@ -980,10 +924,16 @@ class Husqvarna:
                 if method == HttpMethod.GET:
                     response = self.session.get(url, timeout=ApiConfig.TIMEOUT)
                 else:  # method == HttpMethod.POST
+                    # Content-Type per request: form data for the token, JSON:API for the commands
+                    if post_data is not None:
+                        headers = {'Content-Type': 'application/x-www-form-urlencoded'}
+                    else:
+                        headers = {'Content-Type': 'application/vnd.api+json'}
                     response = self.session.post(
                         url, 
                         json=json_post_data, 
                         data=post_data, 
+                        headers=headers,
                         timeout=ApiConfig.TIMEOUT
                     )
 
@@ -995,6 +945,12 @@ class Husqvarna:
                     execution_status = True
                     break
                     
+                elif response.status_code in (400, 401, 403) and url == ApiEndpoints.TOKEN_REQUEST:
+                    # Wrong client_id/secret: retrying does not help
+                    log(f"Authentication refused ({response.status_code}) for url {url}. Check the application key and secret. No retry.")
+                    self.state.error = self._analyze_http_error(response, url, mower_name)
+                    break
+
                 elif response.status_code == 403:
                     # Authentication error (403) - retry a few times
                     # Following the exchange with the helpdesk openapi.servicedesk@husqvarnagroup.com, there
@@ -1008,6 +964,15 @@ class Husqvarna:
                 elif 400 <= response.status_code < 500:
                     # Other client errors (4xx) - don't retry
                     if response.status_code == 429:
+                        retry_after = self._retry_after_seconds(response)
+                        if retry_after is not None and retry_after <= ApiConfig.MAX_RETRY_AFTER and not retried_429:
+                            # Short wait asked by Husqvarna: wait and try once more
+                            log(f"API limit reached (429) for url {url}. Retrying after {retry_after} s.")
+                            retried_429 = True
+                            stop_time = time.time() + retry_after
+                            while time.time() < stop_time and self.session is not None:
+                                time.sleep(0.1)
+                            continue
                         log(f"Retry {retry_counter} - API limit reached (429) for url {url}.")
                     else:
                         log(f"Retry {retry_counter} - Client error ({response.status_code}) for url {url}. No retry.")
@@ -1058,37 +1023,3 @@ class Husqvarna:
 
         # End
         return None
-
-
-if __name__ == "__main__":
-    """
-    Example usage of the Husqvarna API client.
-    This will authenticate, get mower information, and continuously
-    monitor mower status if run directly.
-    """
-    # Example credentials - replace with your own
-    CLIENT_ID = 'xxx'
-    CLIENT_SECRET = 'yyy'
-    
-    husq = Husqvarna(CLIENT_ID, CLIENT_SECRET)
-    
-    if husq:
-        if husq.get_mowers() and husq.get_mowers_info():
-            print(husq.mowers)
-            #print(f"Execute ParkUntilFurtherNotice: {husq.action_ParkUntilFurtherNotice(husq.mowers[0]['name'])} - {husq.get_http_error()}")
-        else:
-            print(f'Error getting mower information: {husq.get_http_error()}')
-            
-        # Continuous monitoring example
-        while True:
-            print(f'are_all_mowers_off: {husq.are_all_mowers_off()}')
-            
-            if husq.get_mowers_info():
-                print(f'({datetime.now()}) {husq.mowers}')
-                print(f"Get messages: {husq.get_mower_messages(husq.mowers[0]['name'])} - {husq.get_http_error()}")
-            else:
-                print(f'({datetime.now()}) Error getting mower information: {husq.get_http_error()}')
-                
-            time.sleep(30)
-    else:
-        print(husq.get_http_error())
