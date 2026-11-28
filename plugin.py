@@ -55,7 +55,7 @@ import Husqvarna
             <li><b>Cutting Height Adjustment:</b> Remotely set the cutting height of your mower.</li>
             <li><b>Next Schedule:</b> Shows the next upcoming scheduled mowing session.</li>
             <li><b>Charging:</b> Separate On/Off device that is On while the mower is charging in its base station.</li>
-            <li><b>Statistics:</b> Number of charging cycles, total cutting time and cutting blade usage time (hours), read from the same status call (no extra API calls).</li>
+            <li><b>Statistics:</b> Number of charging cycles, total cutting time and cutting blade usage time (hours), read from the same status call (no extra API calls). Use the action <b>Reset blade usage</b> after replacing the blades.</li>
             <li><b>Zone Management:</b> Define custom zones for your property to get distance information and easily identify which zone your mower is currently in.</li>
         </ul>
         <p>The RUN device generates a command <b>resume schedule</b> (ON) and <b>park until further notice</b> (OFF). For a fluent integration and the ability to use the timer mechanism of Domoticz to manage the Husqvarna mower, define a full-day schedule (00:00-24:00) on the mower or in the Husqvarna app for the complete week.</p>
@@ -171,6 +171,7 @@ class HusqvarnaAction(str, Enum):
     RESUME_SCHEDULE = Husqvarna.MowerAction.RESUME_SCHEDULE.value
     PARK_UNTIL_FURTHER_NOTICE = Husqvarna.MowerAction.PARK_FURTHER_NOTICE.value
     PARK_UNTIL_NEXT_SCHEDULE = Husqvarna.MowerAction.PARK_NEXT_SCHEDULE.value
+    RESET_BLADE_USAGE = 'Reset blade usage'
 
 @dataclass
 class MowerConfig:
@@ -416,7 +417,7 @@ class HusqvarnaPlugin:
             # Check if we need to prevent starting when charging
             if action.startswith(HusqvarnaAction.START.value) and mower.get('activity') == Husqvarna.Activity.CHARGING.name:
                 exec_state.status = ExecutionStatus.DONE.value
-                update_device(False, Devices, mower_name, UnitId.ACTIONS, 2, 10, Image=image)
+                update_device(False, Devices, mower['name'], UnitId.ACTIONS, 2, 10)
                 Domoticz.Status(f"Mower {mower['name']} cannot be started as it is still charging.")
             else:
                 exec_state.action = action
@@ -898,7 +899,7 @@ class HusqvarnaPlugin:
         
         # Actions selector
         start = f"{HusqvarnaAction.START.value} ({self.config.start_duration/60:.1f}h)"
-        actions = f"|(select)|{start}|{HusqvarnaAction.PAUSE.value}|{HusqvarnaAction.RESUME_SCHEDULE.value}|{HusqvarnaAction.PARK_UNTIL_FURTHER_NOTICE.value}|{HusqvarnaAction.PARK_UNTIL_NEXT_SCHEDULE.value}"
+        actions = f"|(select)|{start}|{HusqvarnaAction.PAUSE.value}|{HusqvarnaAction.RESUME_SCHEDULE.value}|{HusqvarnaAction.PARK_UNTIL_FURTHER_NOTICE.value}|{HusqvarnaAction.PARK_UNTIL_NEXT_SCHEDULE.value}|{HusqvarnaAction.RESET_BLADE_USAGE.value}"
         if not get_unit(Devices, mower_name, UnitId.ACTIONS):
             Domoticz.Unit(
                 DeviceID=mower_name, 
@@ -1055,6 +1056,12 @@ class HusqvarnaPlugin:
             # Resume schedule
             elif action == HusqvarnaAction.RESUME_SCHEDULE.value:
                 status = self.husqvarna_api.action_ResumeSchedule(mower_name)
+
+            # Reset cutting blade usage time (after replacing the blades)
+            elif action == HusqvarnaAction.RESET_BLADE_USAGE.value:
+                status = self.husqvarna_api.reset_blade_usage_time(mower_name)
+                if status:
+                    Domoticz.Status(f"Cutting blade usage time of {mower_name} has been reset.")
                     
             # Set cutting height
             elif action == HusqvarnaAction.SET_CUTTING_HEIGHT.value:

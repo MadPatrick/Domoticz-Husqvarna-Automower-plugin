@@ -444,6 +444,27 @@ class Husqvarna:
         """
         return self._send_action_to_mower(mower_name, MowerAction.START, duration=duration)
 
+    def reset_blade_usage_time(self, mower_name: str) -> bool:
+        """
+        Reset the cutting blade usage time counter (statistics.cuttingBladeUsageTime).
+        Same function as in the Automower Connect app, to be used after replacing the blades.
+        Args:
+            mower_name: Name of the mower
+        Returns:
+            bool: True if successful, False otherwise
+        """
+        if not self._check_access_token_and_renew():
+            return False
+
+        if ( mower_id := self._find_id_from_name(mower_name) ):
+            response = self._http_with_retry(
+                HttpMethod.POST,
+                f'{ApiEndpoints.MOWERS}/{mower_id}/statistics/resetCuttingBladeUsageTime',
+                mower_name=mower_name
+            )
+            return bool(response)
+        return False
+
     def set_headlight(self, mower_name: str, light: bool) -> bool:
         """
         Set the mower's headlight state.
