@@ -60,3 +60,6 @@ Success!
 
 **Don't forget a small gift by using the donation button...**
 
+
+## Tests
+Offline tests (no Husqvarna account or Domoticz needed): `python3 -m unittest discover -s tests -v`. See `tests/README.md`.
