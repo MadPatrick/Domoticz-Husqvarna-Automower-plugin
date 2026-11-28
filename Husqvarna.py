@@ -52,6 +52,7 @@ class ApiEndpoints:
 class ApiConfig:
     """Configuration values for API communication."""
     RETRY_DELAY = 2             # Seconds between API calls for retries
+    MAX_RETRY_AFTER = 10        # Max seconds to wait for a 429 Retry-After before retrying once
     TIMEOUT = 8                 # Seconds for connection and read timeout
     TOKEN_REFRESH_MARGIN = 600  # Seconds before token expiration to refresh
 
@@ -98,7 +99,7 @@ class State(Enum):
     """
     UNKNOWN = 'Unknown'
     NOT_APPLICABLE = ''
-    PAUSED = 'Pauzed'
+    PAUSED = 'Paused'
     IN_OPERATION = 'In operation'
     WAIT_UPDATING = 'Updating firmware'
     WAIT_POWER_UP = 'Power-up testing'
@@ -117,7 +118,7 @@ class PlannerRestrictedReason(Enum):
     WEEK_SCHEDULE = None
     PARK_OVERRIDE = 'Parked (override)'
     SENSOR = 'Grass too short'
-    DAILY_LIMIT = 'Daily mowering limit reached'
+    DAILY_LIMIT = 'Daily mowing limit reached'
     FOTA = 'Updating firmware'
     FROST = 'Frost protection'
     ALL_WORK_AREAS_COMPLETED = 'All areas completed'
@@ -252,7 +253,7 @@ class ErrorCodes:
         118:  'Charging system problem',
         119:  'Zone generator problem',
         120:  'Internal voltage error',
-        121:  'High internal temerature',
+        121:  'High internal temperature',
         122:  'CAN error',
         123:  'Destination not reachable',
         124:  'Destination blocked',
@@ -434,7 +435,6 @@ class Husqvarna:
             return False
 
         if ( mower_id := self._find_id_from_name(mower_name) ):
-            self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
             response = self._http_with_retry(
                 HttpMethod.POST,
                 f'{ApiEndpoints.MOWERS}/{mower_id}/statistics/resetCuttingBladeUsageTime',
@@ -465,7 +465,6 @@ class Husqvarna:
                 }
             }
             
-            self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
             response = self._http_with_retry(
                 HttpMethod.POST,
                 f'{ApiEndpoints.MOWERS}/{mower_id}/settings',
@@ -540,7 +539,6 @@ class Husqvarna:
         """
         # Clear existing headers
         self.session.headers.clear()
-        self.session.headers.update({'Content-Type': 'application/x-www-form-urlencoded'})
         
         # Prepare authentication data
         auth_data = {
@@ -750,7 +748,6 @@ class Husqvarna:
             }
             
         # Send the command
-        self.session.headers.update({'Content-Type': 'application/vnd.api+json'})
         response = self._http_with_retry(
             HttpMethod.POST,
             f'{ApiEndpoints.MOWERS}/{mower_id}/actions',
@@ -882,6 +879,15 @@ class Husqvarna:
             # Handle unexpected errors during analysis
             return f"({mower_name or 'Unknown'} - {response.status_code}) Error analyzing API response (url: {url}, response: {response.text}): {e}"
 
+    @staticmethod
+    def _retry_after_seconds(response: httpx.Response) -> Optional[int]:
+        """Seconds from a Retry-After header (only the number form), or None."""
+        value = response.headers.get('Retry-After', '')
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return None
+
     def _http_with_retry(
         self, 
         method: HttpMethod, 
@@ -902,6 +908,7 @@ class Husqvarna:
             Optional[Dict[str, Any]]: JSON response if successful, None otherwise
         """
         retry_counter = 0
+        retried_429 = False
         execution_status = False
         self.state.error = ''
         response = None
@@ -917,10 +924,16 @@ class Husqvarna:
                 if method == HttpMethod.GET:
                     response = self.session.get(url, timeout=ApiConfig.TIMEOUT)
                 else:  # method == HttpMethod.POST
+                    # Content-Type per request: form data for the token, JSON:API for the commands
+                    if post_data is not None:
+                        headers = {'Content-Type': 'application/x-www-form-urlencoded'}
+                    else:
+                        headers = {'Content-Type': 'application/vnd.api+json'}
                     response = self.session.post(
                         url, 
                         json=json_post_data, 
                         data=post_data, 
+                        headers=headers,
                         timeout=ApiConfig.TIMEOUT
                     )
 
@@ -932,6 +945,12 @@ class Husqvarna:
                     execution_status = True
                     break
                     
+                elif response.status_code in (400, 401, 403) and url == ApiEndpoints.TOKEN_REQUEST:
+                    # Wrong client_id/secret: retrying does not help
+                    log(f"Authentication refused ({response.status_code}) for url {url}. Check the application key and secret. No retry.")
+                    self.state.error = self._analyze_http_error(response, url, mower_name)
+                    break
+
                 elif response.status_code == 403:
                     # Authentication error (403) - retry a few times
                     # Following the exchange with the helpdesk openapi.servicedesk@husqvarnagroup.com, there
@@ -945,6 +964,15 @@ class Husqvarna:
                 elif 400 <= response.status_code < 500:
                     # Other client errors (4xx) - don't retry
                     if response.status_code == 429:
+                        retry_after = self._retry_after_seconds(response)
+                        if retry_after is not None and retry_after <= ApiConfig.MAX_RETRY_AFTER and not retried_429:
+                            # Short wait asked by Husqvarna: wait and try once more
+                            log(f"API limit reached (429) for url {url}. Retrying after {retry_after} s.")
+                            retried_429 = True
+                            stop_time = time.time() + retry_after
+                            while time.time() < stop_time and self.session is not None:
+                                time.sleep(0.1)
+                            continue
                         log(f"Retry {retry_counter} - API limit reached (429) for url {url}.")
                     else:
                         log(f"Retry {retry_counter} - Client error ({response.status_code}) for url {url}. No retry.")

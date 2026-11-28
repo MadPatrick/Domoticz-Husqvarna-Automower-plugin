@@ -269,9 +269,11 @@ class HusqvarnaPlugin:
 
             position_parts = Settings['Location'].split(';')
             # Check if position_parts has at least two elements and they can be converted to float
-            if len(position_parts) >= 2 and all(isinstance(p, str) and p.strip().replace('.', '', 1).isdigit() for p in position_parts[:2]):
-                default_zones = [{"name": Settings['Title'], "latitude": float(position_parts[0]), "longitude": float(position_parts[1])}]
-            else:
+            try:
+                # float() also accepts negative coordinates (south/west)
+                latitude, longitude = float(position_parts[0]), float(position_parts[1])
+                default_zones = [{"name": Settings['Title'], "latitude": latitude, "longitude": longitude}]
+            except (IndexError, ValueError):
                 default_zones = [] # No valid location in settings
 
             self.config.height_min_max = default_height_min_max
@@ -284,7 +286,9 @@ class HusqvarnaPlugin:
                 with open(config_file_path, 'r') as json_file:
                     config_data = json.load(json_file)
                 self.config.zones = config_data.get('zones', default_zones)
-                self.config.height_min_max = config_data.get('height_min_max (cm)', default_height_min_max)
+                height_cfg = config_data.get('height_min_max (cm)', {})
+                # Missing keys (eg only min/max given) fall back to the default per key
+                self.config.height_min_max = {**default_height_min_max, **(height_cfg if isinstance(height_cfg, dict) else {})}
                 self.config.update_interval = config_data.get('update_interval (min)', default_update_interval)
                 self.config.start_duration = config_data.get('start_duration (min)', default_start_duration)
                 self.config.websocket = bool(config_data.get('websocket', True))
@@ -820,9 +824,9 @@ class HusqvarnaPlugin:
                     if mower_name not in self.execution_status:
                         self.execution_status[mower_name] = ExecutionState()
                 # Clean up execution_status for mowers no longer present
-                mowers_to_remove = [ name for name in self.execution_status if name not in current_mowers ]
+                mowers_to_remove = [ name for name in list(self.execution_status) if name not in current_mowers ]
                 for mower_to_del in mowers_to_remove:
-                    del self.execution_status[mower_to_del]
+                    self.execution_status.pop(mower_to_del, None)
                     Domoticz.Debug(f"Removed staled execution status for mower '{mower_to_del}'.")
                 # Device creation touches Devices[...] - deferred to the main
                 # thread, applied from _apply_results() in on_heartbeat().
@@ -891,7 +895,10 @@ class HusqvarnaPlugin:
             update_device(False, Devices, mower_name, UnitId.CUTTING, 2, 10*mower['cutting_height'], Image=image)
             
         # Update actions selector
-        update_device(True, Devices, mower_name, UnitId.ACTIONS, 2, 10, Image=image)
+        # Reset the actions selector, only when it is not already back at its default
+        actions_unit = get_unit(Devices, mower_name, UnitId.ACTIONS)
+        if actions_unit and (actions_unit.nValue != 2 or actions_unit.sValue != '10' or actions_unit.Image != image):
+            update_device(False, Devices, mower_name, UnitId.ACTIONS, 2, 10, Image=image)
 
         # Update next schedule
         schedule_text = self._format_next_schedule_text(mower)
@@ -950,7 +957,7 @@ class HusqvarnaPlugin:
         if not timestamp_ms:
             return ''
         try:
-            slot_dt = datetime.datetime.utcfromtimestamp(timestamp_ms / 1000)
+            slot_dt = datetime.datetime.fromtimestamp(timestamp_ms / 1000, datetime.timezone.utc).replace(tzinfo=None)
             now = datetime.datetime.now()
             if slot_dt.date() == now.date():
                 day_label = 'Today'
@@ -968,7 +975,7 @@ class HusqvarnaPlugin:
         Format the next scheduled mowing session as readable text (with optional HTML subtitle).
         Uses nextStartTimestamp from the Husqvarna planner API (milliseconds).
         Note: Husqvarna API returns local time in the timestamp, not UTC.
-        utcfromtimestamp is used intentionally to avoid double timezone conversion.
+        The timestamp is read as UTC (no local conversion) to avoid a double timezone conversion.
         """
         planner = mower.get('planner', {}) or {}
         restricted_reason = planner.get('restricted_reason', '')
@@ -1194,7 +1201,7 @@ class HusqvarnaPlugin:
                 Name=f"{Parameters['Name']} - {mower_name} - {DeviceText.CUTTING.value}", 
                 TypeName='Selector Switch', 
                 Options={
-                    'LevelActions': '||' * (steps - 1), 
+                    'LevelActions': '|' * steps, 
                     'LevelNames': f'|{level_names}', 
                     'LevelOffHidden': 'true', 
                     'SelectorStyle': '0'

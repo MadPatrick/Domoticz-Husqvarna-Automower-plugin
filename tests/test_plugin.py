@@ -38,7 +38,7 @@ except ImportError:
 
 MOWER = 'Brabander R4'
 INITIAL_STATE = copy.deepcopy(fake_api.STATE)
-SWITCH = {'fail_login': False, 'slow_sec': 0}
+SWITCH = {'fail_login': False, 'slow_sec': 0, 'token_status': 0, 'status_429': 0}
 
 _original_handler = fake_api.handler
 def _handler(request):
@@ -46,6 +46,13 @@ def _handler(request):
     if 'oauth2/token' in url and SWITCH['fail_login']:
         fake_api.CALLS.append((request.method, url, None, b''))
         raise httpx.ConnectError('network down', request=request)
+    if 'oauth2/token' in url and SWITCH['token_status']:
+        fake_api.CALLS.append((request.method, url, None, b''))
+        return httpx.Response(SWITCH['token_status'], json={'error': 'invalid_client'})
+    if request.method == 'GET' and url.endswith(fake_api.MOWER_ID) and SWITCH['status_429']:
+        SWITCH['status_429'] -= 1
+        fake_api.CALLS.append((request.method, url, None, b''))
+        return httpx.Response(429, headers={'Retry-After': '0'}, json={'message': 'Limit Exceeded'})
     if request.method == 'GET' and url.endswith(fake_api.MOWER_ID) and SWITCH['slow_sec']:
         time.sleep(SWITCH['slow_sec'])
     return _original_handler(request)
@@ -72,7 +79,7 @@ class PluginTestCase(unittest.TestCase):
         DomoticzEx.LOG.clear()
         fake_api.CALLS.clear()
         fake_api.STATE.clear(); fake_api.STATE.update(copy.deepcopy(INITIAL_STATE))
-        SWITCH.update(fail_login=False, slow_sec=0)
+        SWITCH.update(fail_login=False, slow_sec=0, token_status=0, status_429=0)
         for name in ('plugin', 'Husqvarna', 'HusqvarnaWebsocket', 'domoticzEx_tools'):
             sys.modules.pop(name, None)
         self.plugin = importlib.import_module('plugin')
@@ -291,6 +298,97 @@ class WebsocketTests(PluginTestCase):
         SWITCH['fail_login'] = False
         self.poll(); self.poll()
         self.assertTrue(self.wait_connected())
+
+
+class LowFindingsTests(PluginTestCase):
+
+    def test_wrong_secret_is_not_retried(self):
+        SWITCH['token_status'] = 403
+        self.plugin.onStart()
+        self.settle(1)
+        self.assertEqual(len(self.calls('POST', '/oauth2/token')), 1)
+
+    def test_429_with_short_retry_after_is_retried_once(self):
+        self.start()
+        SWITCH['status_429'] = 1
+        before = len(self.calls('GET', fake_api.MOWER_ID))
+        self.poll()
+        self.assertEqual(len(self.calls('GET', fake_api.MOWER_ID)) - before, 2)
+        self.assertFalse(self.P.husqvarna_api.state.api_limit_reached)
+
+    def test_content_type_per_request(self):
+        self.start()
+        self.plugin.onCommand(MOWER, self.U.ACTIONS, 'Set Level', self.level('Park'), '')
+        self.settle()
+        self.assertEqual(self.calls('POST', '/actions')[-1][2], 'application/vnd.api+json')
+        self.assertEqual(self.calls('GET', fake_api.MOWER_ID)[-1][2], None)
+        self.assertNotIn('content-type', self.P.husqvarna_api.session.headers)
+
+    def test_actions_selector_not_rewritten_every_poll(self):
+        self.start()
+        actions = self.unit(self.U.ACTIONS)
+        self.poll()
+        updates = actions.updates
+        self.poll(); self.poll()
+        self.assertEqual(actions.updates, updates)
+
+    def test_negative_coordinates_give_default_zone(self):
+        os.remove(os.path.join(self.home, 'Husqvarna.json'))
+        self.plugin.Settings = {'Location': '-33.92;-18.42', 'Title': 'Cape'}
+        self.plugin.onStart()
+        self.assertEqual(self.P.config.zones, [{'name': 'Cape', 'latitude': -33.92, 'longitude': -18.42}])
+
+    def test_partial_height_config_uses_defaults(self):
+        path = os.path.join(self.home, 'Husqvarna.json')
+        with open(path) as f:
+            config = json.load(f)
+        config['height_min_max (cm)'] = {'min': 3, 'max': 7}
+        with open(path, 'w') as f:
+            json.dump(config, f)
+        self.start()
+        cutting = self.unit(self.U.CUTTING)
+        self.assertIsNotNone(cutting)
+        steps = len(cutting.Options['LevelNames'].split('|')) - 1
+        self.assertEqual(steps, 9)
+        self.assertEqual(cutting.Options['LevelActions'].count('|'), steps)
+
+    def test_schedule_label_without_deprecated_utcfromtimestamp(self):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', DeprecationWarning)
+            label = self.P._format_next_schedule_label({'planner': {'next_start_timestamp': 1767225600000}})
+        self.assertTrue(label.endswith('00:00'), label)
+
+    def test_spelling(self):
+        self.assertEqual(self.plugin.Husqvarna.State.PAUSED.value, 'Paused')
+
+
+@unittest.skipUnless(WS_AVAILABLE, 'websocket-client not installed')
+class WebsocketBackoffTests(unittest.TestCase):
+
+    def test_connection_closed_straight_away_backs_off(self):
+        import HusqvarnaWebsocket as hw
+
+        class ClosedSocket:
+            connected = False
+            def settimeout(self, t): pass
+            def recv(self): return ''
+            def send(self, m): pass
+            def close(self): pass
+
+        orig = hw.websocket.create_connection
+        hw.websocket.create_connection = lambda *a, **kw: ClosedSocket()
+        try:
+            t = hw.HusqvarnaWebsocket(lambda: 'Bearer x', lambda e: None, lambda c: None, lambda m: None)
+            delays = []
+            def wait(d):
+                delays.append(d)
+                return len(delays) >= 4
+            t._stop_event.wait = wait
+            t.run()
+        finally:
+            hw.websocket.create_connection = orig
+        self.assertEqual(delays, [2, 4, 8, 16])
 
 
 class ToolsTests(unittest.TestCase):
