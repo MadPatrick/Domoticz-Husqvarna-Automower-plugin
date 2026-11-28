@@ -331,8 +331,12 @@ class Husqvarna:
         Returns:
             httpx.Client: Configured HTTP client
         """
+        # verify defaults to True (httpx's default): unlike a local hub with
+        # a self-signed certificate, api.authentication.husqvarnagroup.dev
+        # and api.amc.husqvarna.dev are public endpoints with CA-signed
+        # certificates, so there's no reason to skip verification - doing so
+        # would also silently accept a MITM'd OAuth token exchange.
         return httpx.Client(
-            verify=False,
             headers={
                 'x-api-key': self.client_id,
                 'accept': 'application/vnd.api+json'
@@ -463,7 +467,7 @@ class Husqvarna:
                 f'{ApiEndpoints.MOWERS}/{mower_id}/statistics/resetCuttingBladeUsageTime',
                 mower_name=mower_name
             )
-            return bool(response)
+            return response is not None
         return False
 
     def set_headlight(self, mower_name: str, light: bool) -> bool:
@@ -498,7 +502,7 @@ class Husqvarna:
                 json_post_data=json_payload,
                 mower_name=mower_name
             )
-            return bool(response)
+            return response is not None
         return False
 
     def set_cutting_height(self, mower_name: str, height: float) -> bool:
@@ -530,7 +534,7 @@ class Husqvarna:
                 json_post_data=json_payload,
                 mower_name=mower_name
             )
-            return bool(response)
+            return response is not None
         return False
 
     def get_timestamp_last_update_mower_list(self) -> datetime:
@@ -817,7 +821,7 @@ class Husqvarna:
             mower_name=mower_name
         )
         
-        return bool(response)
+        return response is not None
 
     @staticmethod
     def _update_error_state(mower: Dict[str, Any]) -> None:
@@ -933,7 +937,7 @@ class Husqvarna:
             else:
                 return f"({mower_name or 'Unknown'} - {response.status_code}) Uncaptured error returned by Husqvarna API (url: {url})"
                 
-        except (httpx.JSONDecodeError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             # Handle non-JSON responses
             return f"({mower_name or 'Unknown'} - {response.status_code}) Uncaptured error returned by Husqvarna API (url: {url}, response: {response.text}) - JSON decode error"
             
@@ -1047,7 +1051,7 @@ class Husqvarna:
                 return {'status_code': response.status_code}
             try:
                 return response.json()
-            except (json.JSONDecodeError, httpx.JSONDecodeError) as e:
+            except json.JSONDecodeError as e:
                 log(f"Error parsing JSON response: {e}")
                 self.state.error = f"Error parsing JSON response: {e}"
                 return None
