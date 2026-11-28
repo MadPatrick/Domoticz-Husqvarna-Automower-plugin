@@ -19,9 +19,8 @@ import datetime
 import json
 import threading
 import queue
-import time
-from typing import Dict, List, Optional, Any, Tuple, Union, Set, cast
-from enum import Enum, IntEnum, auto
+from typing import Dict, List, Optional, Any
+from enum import Enum, IntEnum
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,7 +31,6 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 import DomoticzEx as Domoticz
 from domoticzEx_tools import (
     DomoticzConstants, dump_config_to_log, update_device, timeout_device,
-    check_activity_units_and_timeout, get_device_s_value, get_device_n_value,
     get_unit, get_distance, log_backtrace_error
 )
 
@@ -42,10 +40,10 @@ import HusqvarnaWebsocket
 
 # XML plugin configuration
 """
-<plugin key="Husqvarna" name="Husqvarna" author="Filip Demaertelaere" version="3.0.0">
+<plugin key="Husqvarna" name="Husqvarna" author="Filip Demaertelaere" version="3.0.1">
     <description>
         <h2>Husqvarna</h2>
-        <p>Version 3.0.0</p>
+        <p>Version 3.0.1</p>
         <p>The Husqvarna plugin for Domoticz provides seamless integration with your Husqvarna robotic lawnmowers. Leveraging the official Husqvarna API, this plugin allows you to monitor your mower's status and control key functions directly from your Domoticz environment. It creates virtual devices for each connected mower, offering real-time insights into its activity, battery level, cutting height, and precise location.</p>
         <br/>
         <h2>Key features</h2>
@@ -189,7 +187,7 @@ class MowerConfig:
     zones: List[Dict[str, Any]] = field(default_factory=list)
     height_min_max: Dict[str, Any] = field(default_factory=dict)
     update_interval: Dict[str, Any] = field(default_factory=dict)
-    start_duration: int = field(default_factory=int)
+    start_duration: int = 360
     night_mode: Dict[str, Any] = field(default_factory=dict)  # Night mode configuration
     websocket: bool = True
 
@@ -253,8 +251,9 @@ class HusqvarnaPlugin:
         if Parameters["Mode6"] != '0':
             try:
                 Domoticz.Debugging(int(Parameters["Mode6"]))
-                dump_config_to_log(Parameters, Devices)
-            except Exception as e:
+                # Mode2 is the client_secret: never write it to the log
+                dump_config_to_log(Parameters, Devices, secret_keys=('Password', 'Mode2'))
+            except Exception:
                 pass
 
     def _load_configuration(self) -> None:
@@ -357,7 +356,7 @@ class HusqvarnaPlugin:
 
     def on_message(self, connection: Any, data: Dict) -> None:
         """Handle message events."""
-        Domoticz.Debug(f"onMessage called: {connection.Name} - {data['Status']}")
+        Domoticz.Debug(f"onMessage called: {connection.Name} - {data.get('Status') if isinstance(data, dict) else data}")
 
     def on_command(self, device_id: str, unit: int, command: str, level: int, color: str) -> None:
         """
@@ -488,9 +487,12 @@ class HusqvarnaPlugin:
 
         self.run_again -= 1
         if self.run_again <= 0:
-            # If API not initialized, try to login
-            if self.husqvarna_api is None:
+            # If API not initialized or the (first) login failed, log in again and
+            # reload the mower list. A failed login leaves a Husqvarna object that is
+            # False but not None, so "is None" alone never retried the login.
+            if not self.husqvarna_api:
                 self.tasks_queue.put({'Action': HusqvarnaAction.LOGIN.value})
+                self.tasks_queue.put({'Action': HusqvarnaAction.GET_MOWERS.value})
             
             # Refresh mower list daily
             now = datetime.datetime.now()
@@ -502,6 +504,11 @@ class HusqvarnaPlugin:
                 
             # Update mower status
             self.tasks_queue.put({'Action': HusqvarnaAction.GET_STATUS.value})
+
+            # Safety value until the QueueThread reports the real interval
+            # (set_interval result); prevents a new GET_STATUS every heartbeat
+            # while a slow poll is still running.
+            self.run_again = 5 * DomoticzConstants.MINUTE
             
             # Retry failed commands
             if self.husqvarna_api and self.husqvarna_api.mowers:
@@ -535,6 +542,8 @@ class HusqvarnaPlugin:
                 _, mowers = result
                 for mower in mowers:
                     self._update_mower_devices(mower)
+            elif kind == 'set_interval':
+                _, self.run_again = result
 
     def _retry_failed_commands(self) -> None:
         """Retry failed commands if they haven't exceeded retry limit."""
@@ -580,6 +589,9 @@ class HusqvarnaPlugin:
 
     def _adjust_update_frequency(self) -> None:
         """
+        Runs in the QueueThread: the new interval is handed to the main thread
+        via results_queue (only on_heartbeat() changes self.run_again).
+
         Adjust the update frequency based on:
         1. Night mode (quiet hours)
         2. Errors from Husqvarna Cloud
@@ -587,12 +599,10 @@ class HusqvarnaPlugin:
         4. Whether all mowers are off
         5. Going home (temporary speed boost)
         """
-        now = datetime.datetime.now()
-
         # --- Night mode: checked first, highest priority after errors ---
         if self._is_night_time():
             interval = self.config.night_mode.get('interval', 60)
-            self.run_again = interval * DomoticzConstants.MINUTE
+            run_again = interval * DomoticzConstants.MINUTE
             if self.speed_status != UpdateSpeed.NIGHT:
                 Domoticz.Status(
                     f'Night mode active: polling slowed to {interval} minutes '
@@ -600,43 +610,44 @@ class HusqvarnaPlugin:
                     f'{self.config.night_mode.get("end", 6):02d}:00).'
                 )
                 self.speed_status = UpdateSpeed.NIGHT
+            self.results_queue.put(('set_interval', run_again))
             return  # Skip all other checks during night
 
         # --- Cloud / system errors ---
         if self.system_retries > 5:
-            self.run_again = self.config.update_interval.get('cloud_error', 180) * DomoticzConstants.MINUTE
+            run_again = self.config.update_interval.get('cloud_error', 180) * DomoticzConstants.MINUTE
             if self.speed_status != UpdateSpeed.SYSTEM_ERROR:
                 Domoticz.Status(
-                    f'Reduce status update speed to {self.run_again / DomoticzConstants.MINUTE} minutes '
+                    f'Reduce status update speed to {run_again / DomoticzConstants.MINUTE} minutes '
                     f'because of too many errors from Husqvarna Cloud.'
                 )
                 self.speed_status = UpdateSpeed.SYSTEM_ERROR
 
         # --- API quota / rate limits exceeded ---
         elif self.husqvarna_api and self.husqvarna_api.are_api_limits_reached():
-            self.run_again = self.config.update_interval.get('quota_error', 30) * DomoticzConstants.MINUTE
+            run_again = self.config.update_interval.get('quota_error', 30) * DomoticzConstants.MINUTE
             if self.speed_status != UpdateSpeed.LIMITS_EXCEEDED:
                 Domoticz.Status(
-                    f'Reduce status update speed to {self.run_again / DomoticzConstants.MINUTE} minutes '
+                    f'Reduce status update speed to {run_again / DomoticzConstants.MINUTE} minutes '
                     f'as Husqvarna API limits are reached!'
                 )
                 self.speed_status = UpdateSpeed.LIMITS_EXCEEDED
 
         # --- All mowers are off (e.g. winter storage) ---
         elif self.husqvarna_api and self.husqvarna_api.mowers and self.husqvarna_api.are_all_mowers_off():
-            self.run_again = self.config.update_interval.get('off', 60) * DomoticzConstants.MINUTE
+            run_again = self.config.update_interval.get('off', 60) * DomoticzConstants.MINUTE
             if self.speed_status != UpdateSpeed.ALL_OFF:
                 Domoticz.Status(
-                    f'Reduce status update speed to {self.run_again / DomoticzConstants.MINUTE} minutes '
+                    f'Reduce status update speed to {run_again / DomoticzConstants.MINUTE} minutes '
                     f'as all Husqvarna mowers are off.'
                 )
                 self.speed_status = UpdateSpeed.ALL_OFF
 
         # --- Real-time updates via websocket: REST only for statistics and as safety net ---
         elif self._websocket_connected():
-            self.run_again = self.config.update_interval.get('websocket', 30) * DomoticzConstants.MINUTE
+            run_again = self.config.update_interval.get('websocket', 30) * DomoticzConstants.MINUTE
             if self.speed_status != UpdateSpeed.WEBSOCKET:
-                Domoticz.Status(f'Status update speed set to {self.run_again / DomoticzConstants.MINUTE} minutes as the websocket is connected.')
+                Domoticz.Status(f'Status update speed set to {run_again / DomoticzConstants.MINUTE} minutes as the websocket is connected.')
                 self.speed_status = UpdateSpeed.WEBSOCKET
 
         # --- Temporary speed boost: mower is heading home ---
@@ -645,9 +656,9 @@ class HusqvarnaPlugin:
             for m in self.husqvarna_api.mowers
             if isinstance(m, dict)
         ):
-            self.run_again = DomoticzConstants.MINUTE
+            run_again = DomoticzConstants.MINUTE
             Domoticz.Debug(
-                f'Increasing update speed to {self.run_again / DomoticzConstants.MINUTE} minute(s) '
+                f'Increasing update speed to {run_again / DomoticzConstants.MINUTE} minute(s) '
                 f'as a mower is going home.'
             )
             # No speed_status change; this is a transient boost
@@ -655,12 +666,13 @@ class HusqvarnaPlugin:
         # --- Normal daytime operation ---
         else:
             configured_interval_minutes = float(Parameters.get('Mode5', '1').replace(',', '.'))
-            self.run_again = DomoticzConstants.MINUTE * configured_interval_minutes
+            run_again = DomoticzConstants.MINUTE * configured_interval_minutes
             if self.speed_status != UpdateSpeed.NORMAL:
                 Domoticz.Status(
-                    f'Re-establish normal update speed to {self.run_again / DomoticzConstants.MINUTE} minutes.'
+                    f'Re-establish normal update speed to {run_again / DomoticzConstants.MINUTE} minutes.'
                 )
                 self.speed_status = UpdateSpeed.NORMAL
+        self.results_queue.put(('set_interval', run_again))
 
     def _handle_tasks(self) -> None:
         """
@@ -684,15 +696,12 @@ class HusqvarnaPlugin:
                             self.husqvarna_api = None
                     except AttributeError:
                         pass
-                    #self.tasks_queue.task_done() - the "finally" part is still executed...
                     break
                         
                 # Process the task
                 Domoticz.Debug(f"Handling task: {task['Action']} (parameters: {task}).")
                 self._process_task(task)
 
-            except queue.Empty:
-                pass # Continue loop if queue is empty 
             except Exception as e:
                 Domoticz.Error(f"Unexpected error in task handler: {e}")
                 log_backtrace_error(Parameters)
@@ -724,7 +733,8 @@ class HusqvarnaPlugin:
         elif action == HusqvarnaAction.LOGIN.value:
             self._handle_login_task()
 
-        else:            
+        else:
+            command_sent = False
             # Handle mower list retrieval
             if action == HusqvarnaAction.GET_MOWERS.value:
                 self._handle_get_mowers_task()
@@ -735,10 +745,15 @@ class HusqvarnaPlugin:
                 
             # Handle mower commands
             else:
-                self._handle_mower_command_task(task)
+                command_sent = self._handle_mower_command_task(task)
 
             # Dynamic adaptation of update frequency
             self._adjust_update_frequency()
+
+            # Request quick status update after a command (applied after the
+            # regular interval, so it is not overwritten)
+            if command_sent:
+                self.results_queue.put(('set_interval', DomoticzConstants.MINUTE // 2))
 
     def _handle_login_task(self) -> None:
         """
@@ -748,6 +763,8 @@ class HusqvarnaPlugin:
         """
         Domoticz.Debug("Log in to Husqvarna API.")
         # Ensure Husqvarna instance is re-created on each login attempt for fresh state if needed
+        if self.husqvarna_api is not None:
+            self.husqvarna_api.close()   # free the http session of the previous attempt
         self.husqvarna_api = Husqvarna.Husqvarna(Parameters['Mode1'], Parameters['Mode2'])
         if self.husqvarna_api:
             self.system_retries = 0
@@ -904,7 +921,6 @@ class HusqvarnaPlugin:
 
         state_str = getattr(Husqvarna.State, state, Husqvarna.State.UNKNOWN).value
         activity_str = getattr(Husqvarna.Activity, activity, Husqvarna.Activity.UNKNOWN).value
-        restricted_reason_str = getattr(Husqvarna.PlannerRestrictedReason, restricted_reason, Husqvarna.PlannerRestrictedReason.NONE).value
 
         # When parked in charging station, show "Parked in base until <next schedule>"
         if activity == Husqvarna.Activity.PARKED_IN_CS.name:
@@ -1187,9 +1203,9 @@ class HusqvarnaPlugin:
                 Used=1
             ).Create()
         else:
-           Domoticz.Error(f"Error creating cutting height selector.")
+           Domoticz.Error("Error creating cutting height selector.")
 
-    def _handle_mower_command_task(self, task: Dict[str, Any]) -> None:
+    def _handle_mower_command_task(self, task: Dict[str, Any]) -> bool:
         """
         Handle mower commands like start, pause, park, etc.
         Args:
@@ -1199,18 +1215,18 @@ class HusqvarnaPlugin:
 
         if not self.husqvarna_api:
             Domoticz.Debug("Cannot execute command: API not initialized")
-            return
+            return False
 
         action = task['Action']
         mower_name = task.get('Mower_name')
         
         if not mower_name:
             Domoticz.Debug(f"Missing mower name for action {action}")
-            return
+            return False
 
         if self.husqvarna_api.is_mower_off(mower_name):
             Domoticz.Debug(f"Mower {mower_name} is switched off. Action {action} will not be executed.")
-            return
+            return False
             
         # Initialize execution status tracking if not exists
         if mower_name not in self.execution_status:
@@ -1267,13 +1283,13 @@ class HusqvarnaPlugin:
                 Domoticz.Error(f"Error executing {action} on {mower_name}: {self.husqvarna_api.get_http_error()}")
                 self.results_queue.put(('timeout_device', mower_name))
                 self.execution_status[mower_name].status = ExecutionStatus.ERROR.value
-                
-            # Request quick status update after command
-            self.run_again = DomoticzConstants.MINUTE / 2
+
+            return True
                 
         except Exception as e:
             Domoticz.Error(f"Error executing command {action} on {mower_name}: {e}")
             self.execution_status[mower_name].status = ExecutionStatus.ERROR.value
+        return False
 
 # Global plugin instance
 _plugin = HusqvarnaPlugin()
