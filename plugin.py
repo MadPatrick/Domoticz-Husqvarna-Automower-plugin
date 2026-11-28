@@ -40,10 +40,10 @@ import Husqvarna
 
 # XML plugin configuration
 """
-<plugin key="Husqvarna" name="Husqvarna" author="Filip Demaertelaere" version="2.1.3">
+<plugin key="Husqvarna" name="Husqvarna" author="Filip Demaertelaere" version="2.2.0">
     <description>
         <h2>Husqvarna</h2>
-        <p>Version 2.1.3</p>
+        <p>Version 2.2.0</p>
         <p>The Husqvarna plugin for Domoticz provides seamless integration with your Husqvarna robotic lawnmowers. Leveraging the official Husqvarna API, this plugin allows you to monitor your mower's status and control key functions directly from your Domoticz environment. It creates virtual devices for each connected mower, offering real-time insights into its activity, battery level, cutting height, and precise location.</p>
         <br/>
         <h2>Key features</h2>
@@ -54,6 +54,8 @@ import Husqvarna
             <li><b>Remote Control Actions:</b> Start mowing, pause operations, resume schedules, or park the mower (until further notice or next schedule).</li>
             <li><b>Cutting Height Adjustment:</b> Remotely set the cutting height of your mower.</li>
             <li><b>Next Schedule:</b> Shows the next upcoming scheduled mowing session.</li>
+            <li><b>Charging:</b> Separate On/Off device that is On while the mower is charging in its base station.</li>
+            <li><b>Statistics:</b> Number of charging cycles, total cutting time and cutting blade usage time (hours), read from the same status call (no extra API calls). Use the action <b>Reset blade usage</b> after replacing the blades.</li>
             <li><b>Zone Management:</b> Define custom zones for your property to get distance information and easily identify which zone your mower is currently in.</li>
         </ul>
         <p>The RUN device generates a command <b>resume schedule</b> (ON) and <b>park until further notice</b> (OFF). For a fluent integration and the ability to use the timer mechanism of Domoticz to manage the Husqvarna mower, define a full-day schedule (00:00-24:00) on the mower or in the Husqvarna app for the complete week.</p>
@@ -120,6 +122,10 @@ class UnitId(IntEnum):
     LOCATION = 5
     CUTTING = 6
     NEXT_SCHEDULE = 7
+    CHARGING = 8
+    CHARGING_CYCLES = 9
+    CUTTING_TIME = 10
+    BLADE_USAGE = 11
 
 class DeviceText(str, Enum):
     """Text identifiers for device names."""
@@ -130,6 +136,10 @@ class DeviceText(str, Enum):
     LOCATION = 'Location'
     CUTTING = 'Cutting Height (cm)'
     NEXT_SCHEDULE = 'Next Schedule'
+    CHARGING = 'Charging'
+    CHARGING_CYCLES = 'Charging Cycles'
+    CUTTING_TIME = 'Total Cutting Time'
+    BLADE_USAGE = 'Blade Usage Time'
 
 class ImageIdentifier(str, Enum):
     """Custom image identifiers for Husqvarna mower devices."""
@@ -161,6 +171,7 @@ class HusqvarnaAction(str, Enum):
     RESUME_SCHEDULE = Husqvarna.MowerAction.RESUME_SCHEDULE.value
     PARK_UNTIL_FURTHER_NOTICE = Husqvarna.MowerAction.PARK_FURTHER_NOTICE.value
     PARK_UNTIL_NEXT_SCHEDULE = Husqvarna.MowerAction.PARK_NEXT_SCHEDULE.value
+    RESET_BLADE_USAGE = 'Reset blade usage'
 
 @dataclass
 class MowerConfig:
@@ -406,7 +417,7 @@ class HusqvarnaPlugin:
             # Check if we need to prevent starting when charging
             if action.startswith(HusqvarnaAction.START.value) and mower.get('activity') == Husqvarna.Activity.CHARGING.name:
                 exec_state.status = ExecutionStatus.DONE.value
-                update_device(False, Devices, mower_name, UnitId.ACTIONS, 2, 10, Image=image)
+                update_device(False, Devices, mower['name'], UnitId.ACTIONS, 2, 10)
                 Domoticz.Status(f"Mower {mower['name']} cannot be started as it is still charging.")
             else:
                 exec_state.action = action
@@ -693,12 +704,26 @@ class HusqvarnaPlugin:
         schedule_text = self._format_next_schedule_text(mower)
         update_device(False, Devices, mower_name, UnitId.NEXT_SCHEDULE, 0, schedule_text, Image=image)
 
+        # Update charging indicator
+        charging = 1 if mower.get('activity') == Husqvarna.Activity.CHARGING.name else 0
+        update_device(False, Devices, mower_name, UnitId.CHARGING, charging, charging, Image=image, BatteryLevel=mower.get('battery_pct', 0))
+
+        # Update statistics (only when reported by the mower)
+        statistics = mower.get('statistics', {}) or {}
+        if statistics.get('number_of_charging_cycles') is not None:
+            cycles = int(statistics['number_of_charging_cycles'])
+            update_device(False, Devices, mower_name, UnitId.CHARGING_CYCLES, cycles, str(cycles), Image=image)
+        for unit, key in ((UnitId.CUTTING_TIME, 'total_cutting_time'), (UnitId.BLADE_USAGE, 'cutting_blade_usage_time')):
+            if statistics.get(key) is not None:
+                hours = round(statistics[key] / 3600, 1)
+                update_device(False, Devices, mower_name, unit, int(hours), f'{hours:.1f}', Image=image)
+
     def _format_state_text(self, mower: Dict[str, Any]) -> str:
         """Format the state text based on mower state, activity, and error."""
         error_state = mower.get('error_state', '')
         state = mower.get('state', '')
         activity = mower.get('activity', '')
-        restricted_reason = mower.get('restricted_reason', '')
+        restricted_reason = mower.get('planner', {}).get('restricted_reason') or ''
 
         state_str = getattr(Husqvarna.State, state, Husqvarna.State.UNKNOWN).value
         activity_str = getattr(Husqvarna.Activity, activity, Husqvarna.Activity.UNKNOWN).value
@@ -710,8 +735,8 @@ class HusqvarnaPlugin:
             return f"{base_str}\n<body><p style=\"line-height:80%;font-size:80%;\">{error_state.strip()}</p></body>"
 
         else:
-            if restricted_reason:
-                return f"{base_str}\n<body><p style=\"line-height:80%;font-size:80%;\">{restricted_str}</p></body>"
+            if restricted_reason_str:
+                return f"{base_str}\n<body><p style=\"line-height:80%;font-size:80%;\">{restricted_reason_str}</p></body>"
             else:
                 return base_str
 
@@ -749,7 +774,7 @@ class HusqvarnaPlugin:
 
             result = f'{day_label} {slot_dt.strftime("%H:%M")}'
 
-            if restricted_reason is not Husqvarna.PlannerRestrictedReason.NONE.name:
+            if restricted_reason and restricted_reason != Husqvarna.PlannerRestrictedReason.NONE.name:
                 if ( reason_text := getattr(Husqvarna.PlannerRestrictedReason, restricted_reason, Husqvarna.PlannerRestrictedReason.NONE).value ):
                     result += f"\n<body><p style=\"line-height:80%;font-size:80%;\">{reason_text}</p></body>"
 
@@ -874,7 +899,7 @@ class HusqvarnaPlugin:
         
         # Actions selector
         start = f"{HusqvarnaAction.START.value} ({self.config.start_duration/60:.1f}h)"
-        actions = f"|(select)|{start}|{HusqvarnaAction.PAUSE.value}|{HusqvarnaAction.RESUME_SCHEDULE.value}|{HusqvarnaAction.PARK_UNTIL_FURTHER_NOTICE.value}|{HusqvarnaAction.PARK_UNTIL_NEXT_SCHEDULE.value}"
+        actions = f"|(select)|{start}|{HusqvarnaAction.PAUSE.value}|{HusqvarnaAction.RESUME_SCHEDULE.value}|{HusqvarnaAction.PARK_UNTIL_FURTHER_NOTICE.value}|{HusqvarnaAction.PARK_UNTIL_NEXT_SCHEDULE.value}|{HusqvarnaAction.RESET_BLADE_USAGE.value}"
         if not get_unit(Devices, mower_name, UnitId.ACTIONS):
             Domoticz.Unit(
                 DeviceID=mower_name, 
@@ -908,6 +933,38 @@ class HusqvarnaPlugin:
             ).Create()
             new_device_created = True
         
+        # Charging indicator
+        if not get_unit(Devices, mower_name, UnitId.CHARGING):
+            Domoticz.Unit(
+                DeviceID=mower_name,
+                Unit=UnitId.CHARGING,
+                Name=f"{Parameters['Name']} - {mower_name} - {DeviceText.CHARGING.value}",
+                Type=244,
+                Subtype=73,
+                Switchtype=0,
+                Image=Images[ImageIdentifier.STANDARD.value].ID,
+                Used=1
+            ).Create()
+            new_device_created = True
+
+        # Statistics
+        for unit, text, axis in (
+            (UnitId.CHARGING_CYCLES, DeviceText.CHARGING_CYCLES, '0;cycles'),
+            (UnitId.CUTTING_TIME, DeviceText.CUTTING_TIME, '0;h'),
+            (UnitId.BLADE_USAGE, DeviceText.BLADE_USAGE, '0;h'),
+        ):
+            if not get_unit(Devices, mower_name, unit):
+                Domoticz.Unit(
+                    DeviceID=mower_name,
+                    Unit=unit,
+                    Name=f"{Parameters['Name']} - {mower_name} - {text.value}",
+                    TypeName='Custom',
+                    Options={'Custom': axis},
+                    Image=Images[ImageIdentifier.STANDARD.value].ID,
+                    Used=0
+                ).Create()
+                new_device_created = True
+
         # Set all devices as timed out until we get real data
         if new_device_created: 
             timeout_device(Devices, device_id=mower_name)
@@ -999,6 +1056,12 @@ class HusqvarnaPlugin:
             # Resume schedule
             elif action == HusqvarnaAction.RESUME_SCHEDULE.value:
                 status = self.husqvarna_api.action_ResumeSchedule(mower_name)
+
+            # Reset cutting blade usage time (after replacing the blades)
+            elif action == HusqvarnaAction.RESET_BLADE_USAGE.value:
+                status = self.husqvarna_api.reset_blade_usage_time(mower_name)
+                if status:
+                    Domoticz.Status(f"Cutting blade usage time of {mower_name} has been reset.")
                     
             # Set cutting height
             elif action == HusqvarnaAction.SET_CUTTING_HEIGHT.value:
