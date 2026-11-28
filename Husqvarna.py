@@ -706,6 +706,14 @@ class Husqvarna:
                     # Settings
                     self.mowers[index]['cutting_height'] = attributes.get('settings', {}).get('cuttingHeight', 0)
 
+                    # Statistics (not every model reports every field; missing values stay None)
+                    statistics = attributes.get('statistics', {}) or {}
+                    self.mowers[index]['statistics'] = {
+                        'number_of_charging_cycles': statistics.get('numberOfChargingCycles'),
+                        'total_cutting_time': statistics.get('totalCuttingTime'),            # seconds
+                        'cutting_blade_usage_time': statistics.get('cuttingBladeUsageTime'), # seconds
+                    }
+
                     # Schedule information
                     planner = attributes.get('planner', {})
                     self.mowers[index]['planner'] = {}
