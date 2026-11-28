@@ -1,8 +1,9 @@
 {
     "height_min_max (cm)": { "min": 2, "max": 6, "steps": 9 },
-    "update_interval (min)": { "off": 60, "cloud_error": 180, "quota_error": 30 },
+    "update_interval (min)": { "off": 60, "cloud_error": 180, "quota_error": 30, "websocket": 30 },
     "start_duration (min)": 420,
     "night_mode": { "start": 22, "end": 6, "interval": 60 },
+    "websocket": true,
     "zones": [
         { "name": "Front garden", "latitude": 50.8503, "longitude": 4.3517 },
         { "name": "Back garden", "latitude": 50.8400, "longitude": 4.3400 }
