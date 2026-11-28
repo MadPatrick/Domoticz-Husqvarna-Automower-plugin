@@ -978,6 +978,9 @@ class Husqvarna:
 
         # Return parsed JSON response if successful
         if execution_status and response is not None:
+            # Some endpoints (eg resetCuttingBladeUsageTime) answer 2xx without a body
+            if not response.content:
+                return {'status_code': response.status_code}
             try:
                 return response.json()
             except (json.JSONDecodeError, httpx.JSONDecodeError) as e:
