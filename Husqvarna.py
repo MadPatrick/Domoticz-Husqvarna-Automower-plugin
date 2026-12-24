@@ -11,7 +11,7 @@ Based on the official Husqvarna API:
 https://developer.husqvarnagroup.cloud/
 
 Author: Filip Demaertelaere
-Version: 3.0.1
+Version: 3.0.2
 """
 
 import time
@@ -609,17 +609,19 @@ class Husqvarna:
         """
         response = self._http_with_retry(HttpMethod.GET, ApiEndpoints.MOWERS)
         if response:
-            # Extract mower IDs and names
+            # Keep the known status of each mower (battery, activity, planner, ...):
+            # only the list itself (id and name) is refreshed. Replacing the dicts
+            # would leave empty mowers until the next successful status poll.
             try:
-                self.mowers = [
-                    {
-                        'id': mower.get('id'),
-                        'name': mower.get('attributes', {}).get('system', {}).get('name')
-                    }
-                    for mower in response.get('data', [])
-                ]
+                known = {mower.get('id'): mower for mower in self.mowers}
+                mowers = []
+                for item in response.get('data', []):
+                    mower = known.get(item.get('id')) or {'id': item.get('id')}
+                    mower['name'] = item.get('attributes', {}).get('system', {}).get('name')
+                    mowers.append(mower)
+                self.mowers = mowers
                 return True
-            except (KeyError, TypeError) as e:
+            except (KeyError, TypeError, AttributeError) as e:
                 log(f"Error parsing mower list: {e}")
                 return False
         return False
@@ -909,6 +911,7 @@ class Husqvarna:
         """
         retry_counter = 0
         retried_429 = False
+        retried_401 = False
         execution_status = False
         self.state.error = ''
         response = None
@@ -950,6 +953,17 @@ class Husqvarna:
                     log(f"Authentication refused ({response.status_code}) for url {url}. Check the application key and secret. No retry.")
                     self.state.error = self._analyze_http_error(response, url, mower_name)
                     break
+
+                elif response.status_code == 401 and not retried_401:
+                    # Token refused before its local expiry (revoked, session ended at
+                    # Husqvarna): get a new token and try once more
+                    log(f"Access token refused (401) for url {url}. Requesting a new token and retrying once.")
+                    retried_401 = True
+                    self.state.authenticated = self._get_access_token()
+                    if not self.state.authenticated:
+                        self.state.error = self._analyze_http_error(response, url, mower_name)
+                        break
+                    continue
 
                 elif response.status_code == 403:
                     # Authentication error (403) - retry a few times
