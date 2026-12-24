@@ -38,7 +38,7 @@ except ImportError:
 
 MOWER = 'Brabander R4'
 INITIAL_STATE = copy.deepcopy(fake_api.STATE)
-SWITCH = {'fail_login': False, 'slow_sec': 0, 'token_status': 0, 'status_429': 0}
+SWITCH = {'fail_login': False, 'slow_sec': 0, 'token_status': 0, 'status_429': 0, 'status_401': 0}
 
 _original_handler = fake_api.handler
 def _handler(request):
@@ -53,6 +53,10 @@ def _handler(request):
         SWITCH['status_429'] -= 1
         fake_api.CALLS.append((request.method, url, None, b''))
         return httpx.Response(429, headers={'Retry-After': '0'}, json={'message': 'Limit Exceeded'})
+    if request.method == 'GET' and url.endswith(fake_api.MOWER_ID) and SWITCH['status_401']:
+        SWITCH['status_401'] -= 1
+        fake_api.CALLS.append((request.method, url, None, b''))
+        return httpx.Response(401, json={'message': 'Unauthorized'})
     if request.method == 'GET' and url.endswith(fake_api.MOWER_ID) and SWITCH['slow_sec']:
         time.sleep(SWITCH['slow_sec'])
     return _original_handler(request)
@@ -79,7 +83,7 @@ class PluginTestCase(unittest.TestCase):
         DomoticzEx.LOG.clear()
         fake_api.CALLS.clear()
         fake_api.STATE.clear(); fake_api.STATE.update(copy.deepcopy(INITIAL_STATE))
-        SWITCH.update(fail_login=False, slow_sec=0, token_status=0, status_429=0)
+        SWITCH.update(fail_login=False, slow_sec=0, token_status=0, status_429=0, status_401=0)
         for name in ('plugin', 'Husqvarna', 'HusqvarnaWebsocket', 'domoticzEx_tools'):
             sys.modules.pop(name, None)
         self.plugin = importlib.import_module('plugin')
@@ -250,6 +254,36 @@ class LoginTests(PluginTestCase):
         self.assertIn(MOWER, self.plugin.Devices)
         self.assertEqual(self.unit(self.U.BATTERY).sValue, '55')
 
+
+    def test_401_gets_a_new_token_and_retries(self):
+        self.start()
+        fake_api.CALLS.clear()
+        SWITCH['status_401'] = 1
+        self.poll()
+        self.assertEqual(len(self.calls('POST', 'oauth2/token')), 1)
+        self.assertEqual(len(self.calls('GET', fake_api.MOWER_ID)), 2)
+        self.assertFalse([m for l, m in DomoticzEx.LOG if l == 'E'])
+
+
+class MowerListTests(PluginTestCase):
+
+    def test_daily_mower_list_keeps_status(self):
+        self.start()
+        self.P.tasks_queue.put({'Action': self.plugin.HusqvarnaAction.GET_MOWERS.value})
+        self.P.tasks_queue.join()
+        mower = self.P.husqvarna_api.mowers[0]
+        self.assertEqual(mower['activity'], 'CHARGING')
+        self.assertEqual(mower['battery_pct'], 55)
+        # A websocket event before the next status poll must not blank the devices
+        self.P.tasks_queue.put({'Action': self.plugin.HusqvarnaAction.WS_EVENT.value,
+                                'Event': {'id': fake_api.MOWER_ID, 'type': 'battery-event-v2',
+                                          'attributes': {'battery': {'batteryPercent': 56}}}})
+        self.P.tasks_queue.join()
+        self.plugin.onHeartbeat()
+        self.assertEqual(self.unit(self.U.BATTERY).sValue, '56')
+        self.assertEqual(self.unit(self.U.RUN).nValue, 1)
+        self.assertEqual(self.unit(self.U.CHARGING).nValue, 1)
+        self.assertEqual(self.unit(self.U.LOCATION).sValue, 'Parked in base')
 
 class DebugLogTests(PluginTestCase):
     debug = '62'
